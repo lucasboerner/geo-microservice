@@ -91,6 +91,11 @@ The build is **skipped on every later boot** (the `osrm-init` container writes a
 volumes exist. Changing `REGION` re-triggers the full peak — see the rebuild
 note below.
 
+**Serving and building are separate sizing problems.** Serving needs ~2–4 GB
+RAM; only the one-time OSRM build peaks at ~17 GB for DE. A host below the
+peak can serve a graph built elsewhere — see
+[Building the OSRM graph on another machine](#building-the-osrm-graph-on-another-machine).
+
 Both datasets are stored in named volumes (`photon_data`, `osrm_data`), so
 **subsequent boots are fast** — the import is skipped. To rebuild for a new
 `REGION`, remove the volumes first:
@@ -103,22 +108,146 @@ docker compose up
 
 ### ARM hosts (Apple Silicon, Hetzner CAX, …)
 
-Before deploying on `arm64`, verify the upstream images publish an `arm64`
-variant:
+All images run natively on `arm64`: the pinned upstream tags
+(`rtuszik/photon-docker:2.5.0`, `ghcr.io/project-osrm/osrm-backend:v26.11.0-debian`)
+publish `amd64` and `arm64`, and the gateway image on GHCR is built for both by
+`.github/workflows/release.yml`. When bumping a tag, check it still has `arm64`:
 
 ```bash
-docker buildx imagetools inspect rtuszik/photon-docker:latest
-docker buildx imagetools inspect ghcr.io/project-osrm/osrm-backend:latest
+docker buildx imagetools inspect rtuszik/photon-docker:2.5.0
+docker buildx imagetools inspect ghcr.io/project-osrm/osrm-backend:v26.11.0-debian
 ```
 
-If a tag is `amd64`-only, build it locally (both are architecture-portable) or
-run it under emulation. The gateway image (FrankenPHP) builds fine on `arm64`.
+The OSRM tag must be the same in `osrm-init` and `osrm` (in every compose file):
+a graph only loads in the OSRM version that built it. Bumping the tag means
+rebuilding `osrm_data`.
 
 ### Photon download mirror
 
 The `rtuszik/photon-docker` image defaults its index download to a community
 mirror. For production, point it at the official GraphHopper server or a dump
 you host yourself (set `BASE_URL` on the `photon` service in `compose.yaml`).
+
+---
+
+## Self-hosting from images
+
+`compose.selfhost.yaml` runs the stack from published images only: no checkout
+needed on the server, no build, no host ports, no bind mounts for the serving
+services. The gateway image is `ghcr.io/lucasboerner/geo-microservice:${IMAGE_TAG}`
+(`linux/amd64` + `linux/arm64`; tags `latest` from `main`, `sha-<short>`, and the
+semver of `v*` git tags).
+
+On the server you need `compose.selfhost.yaml` (plus `compose.traefik.yaml` if
+you use Traefik) and a `.env` made from `.env.dist`. Set at least:
+
+- `APP_SECRET` — required; generate with `openssl rand -hex 16`.
+- `IMAGE_TAG` — pin a released version in production instead of `latest`.
+- `REGION`, `API_KEY`, `CORS_ALLOW_ORIGIN`, … as in [Configuration](#configuration).
+- Keep the `COMPOSE_PROFILES=${ENABLE_REDIS:-false}` line from `.env.dist`.
+
+```bash
+docker compose -f compose.selfhost.yaml up -d
+```
+
+The file publishes **no port**: put a reverse proxy in front (see
+[Behind Traefik](#behind-traefik)) or add your own override with a `ports:`
+entry for `gateway`. The app settings are passed to the gateway explicitly,
+because the prod image otherwise falls back to the committed dev `.env` baked
+into it (e.g. `API_KEY=1234`).
+
+**OSRM graph.** The serving path never builds the graph. `osrm` serves whatever
+`osrm_data` holds and refuses to start (clear log line, restart loop) until the
+volume contains a finished graph (the `.osrm-build-complete` marker). Fill it in
+one of two ways:
+
+- **Build in place** — needs the build RAM (~17 GB for DE) and `osrm/build.sh`
+  next to the compose file (the only repo file this needs; the bind mount fails
+  if it is missing). `osrm-init` sits in the `osrm-build` profile, so it only runs
+  when asked for:
+
+  ```bash
+  docker compose -f compose.selfhost.yaml run --rm osrm-init
+  docker compose -f compose.selfhost.yaml up -d
+  ```
+
+- **Import** a graph built on a bigger machine — see below.
+
+Photon downloads its prebuilt index on first boot as usual; it needs no build.
+
+### Behind Traefik
+
+`compose.traefik.yaml` is an overlay on `compose.selfhost.yaml` for a Traefik
+(v2/v3) that discovers containers via Docker labels:
+
+```bash
+docker compose -f compose.selfhost.yaml -f compose.traefik.yaml up -d
+```
+
+What it adds to `gateway` only (photon, osrm and redis stay internal):
+
+- joins the external Docker network `${TRAEFIK_NETWORK:-traefik}` in addition to
+  the stack's default network; the network must already exist;
+- Caddy serves plain HTTP on `:80` with `auto_https off` — TLS is Traefik's job;
+- `SYMFONY_TRUSTED_PROXIES=PRIVATE_SUBNETS` plus `X-Forwarded-*` headers, so the
+  app sees the client's `https` scheme, host and IP;
+- labels: router rule ``Host(`${GEO_DOMAIN}`)``, entrypoint
+  `${TRAEFIK_ENTRYPOINT:-websecure}`, cert resolver
+  `${TRAEFIK_CERTRESOLVER:-letsencrypt}`, service port `80`.
+
+`GEO_DOMAIN` is required; the `TRAEFIK_*` variables must match your Traefik's
+static configuration. The router and service are named `geo`; rename them in the
+overlay if that name is already taken on your Traefik.
+
+### Building the OSRM graph on another machine
+
+The graph build peaks far above what serving needs (~17 GB RAM for DE vs.
+~2–4 GB to serve), so a small server can serve a graph built on a bigger
+machine. Rules:
+
+- Same OSRM image tag on both sides (`v26.11.0-debian`) — graphs are not portable
+  across OSRM versions.
+- Same `REGION`, `GEOFABRIK_URL` and `OSRM_PROFILE` as the server's `.env`.
+- Build on the same CPU architecture as the server (e.g. Apple Silicon → `arm64`
+  server). OSRM does not promise its graph files are portable across
+  architectures.
+
+**1. Build** on the big machine, in a checkout of this repo (the dev
+`compose.yaml` uses the same pinned tag):
+
+```bash
+REGION=de docker compose run --rm osrm-init
+```
+
+**2. Export** the `osrm_data` volume through a throwaway container (the pinned
+OSRM image has `tar`). The source `.osm.pbf` is not needed to serve, so it is
+dropped; the `.osrm-build-complete` marker must stay — `osrm` refuses to start
+without it. The volume is `<compose project>_osrm_data`; the project name is the
+directory name unless set with `-p` / `COMPOSE_PROJECT_NAME` (`docker volume ls`
+shows it):
+
+```bash
+OSRM_IMAGE=ghcr.io/project-osrm/osrm-backend:v26.11.0-debian
+docker run --rm -v geo-microservice_osrm_data:/data:ro -v "$PWD":/backup "$OSRM_IMAGE" \
+  tar -C /data --exclude=region.osm.pbf -czf /backup/osrm_data.tar.gz .
+tar -tzf osrm_data.tar.gz | grep -F .osrm-build-complete   # marker must be listed
+```
+
+**3. Copy** it to the server, e.g. `scp osrm_data.tar.gz <user>@<server>:<stack-dir>/`.
+
+**4. Import** on the server, in the directory holding `compose.selfhost.yaml`.
+`create` makes the volume under the stack's project name without starting
+anything; import into an **empty** volume (to replace a graph, `docker compose
+… down` and `docker volume rm <project>_osrm_data` first):
+
+```bash
+OSRM_IMAGE=ghcr.io/project-osrm/osrm-backend:v26.11.0-debian
+docker compose -f compose.selfhost.yaml create osrm
+docker volume ls --filter name=osrm_data                     # -> <project>_osrm_data
+docker run --rm -v <project>_osrm_data:/data -v "$PWD":/backup:ro "$OSRM_IMAGE" \
+  tar -C /data -xzf /backup/osrm_data.tar.gz
+docker compose -f compose.selfhost.yaml up -d                # add -f compose.traefik.yaml if used
+```
 
 ---
 
@@ -179,6 +308,17 @@ annotated template.
 | `FRANKENPHP_MAX_WAIT_TIME` | `10s`           | Reject a request that waited this long for a free worker, instead of queueing until the client times out. |
 | `PHOTON_URL`        | `http://photon:2322`   | Internal Photon URL. Set automatically under Compose; only change for bare-metal setups. |
 | `OSRM_URL`          | `http://osrm:5000`     | Internal OSRM URL. Set automatically under Compose; only change for bare-metal setups.   |
+
+Only for [`compose.selfhost.yaml`](#self-hosting-from-images) / [`compose.traefik.yaml`](#behind-traefik):
+
+| Variable               | Default       | Purpose                                                                                 |
+|------------------------|---------------|-----------------------------------------------------------------------------------------|
+| `APP_SECRET`           | *(required)*  | Symfony secret for the prod image. `openssl rand -hex 16`.                              |
+| `IMAGE_TAG`            | `latest`      | Gateway image tag on GHCR (`latest`, a release version, `sha-<short>`). Pin in production. |
+| `GEO_DOMAIN`           | *(required)*  | Traefik only: host name of the router rule ``Host(`…`)``.                              |
+| `TRAEFIK_NETWORK`      | `traefik`     | Traefik only: external Docker network shared with Traefik.                              |
+| `TRAEFIK_ENTRYPOINT`   | `websecure`   | Traefik only: entrypoint the router listens on.                                         |
+| `TRAEFIK_CERTRESOLVER` | `letsencrypt` | Traefik only: certificate resolver for the router's TLS.                                |
 
 `COMPOSE_PROFILES` in `.env` is **plumbing** that maps `ENABLE_REDIS` onto a
 Compose profile — leave it as-is; toggle Redis via `ENABLE_REDIS`.
@@ -346,7 +486,12 @@ wrong shape. The script is `bin/smoke.sh`.
 - **Data import lives in `osrm/build.sh`** (idempotent), never in PHP.
 
 Services: `gateway` (this app), `photon`, `osrm` (+ one-shot `osrm-init`), and an
-optional `redis`. See `compose.yaml`.
+optional `redis`. Compose files:
+
+- `compose.yaml` (+ `compose.override.yaml`, auto-loaded) — local development, builds the gateway and the OSRM graph.
+- `compose.prod.yaml` — overlay on `compose.yaml` that builds the prod image locally.
+- `compose.selfhost.yaml` — production from published images, no build, no ports ([Self-hosting](#self-hosting-from-images)).
+- `compose.traefik.yaml` — overlay on `compose.selfhost.yaml` for Traefik ([Behind Traefik](#behind-traefik)).
 
 ---
 
