@@ -1,0 +1,40 @@
+# Overlay on compose.selfhost.yaml: publish the gateway through an existing Traefik v2/v3
+# that watches Docker labels and shares an external network with this stack.
+#
+#   docker compose -f compose.selfhost.yaml -f compose.traefik.yaml up -d
+#
+# Requires GEO_DOMAIN. TRAEFIK_NETWORK, TRAEFIK_ENTRYPOINT and TRAEFIK_CERTRESOLVER default
+# to traefik / websecure / letsencrypt; set them to match your Traefik's static config.
+# Only the gateway joins the proxy network; photon, osrm and redis stay internal.
+
+services:
+  gateway:
+    environment:
+      # Traefik terminates TLS: Caddy serves plain HTTP on :80 and must not try to
+      # obtain certificates or redirect to HTTPS itself.
+      SERVER_NAME: ":80"
+      CADDY_GLOBAL_OPTIONS: "auto_https off"
+      # Trust X-Forwarded-* from the proxy, so the app sees the client's https scheme,
+      # host and IP (absolute URLs in /docs, CORS). Read natively by Symfony >= 7.2.
+      # Private ranges are safe here: the gateway publishes no host port, so only
+      # containers on the Docker networks can reach it.
+      SYMFONY_TRUSTED_PROXIES: PRIVATE_SUBNETS
+      SYMFONY_TRUSTED_HEADERS: x-forwarded-for,x-forwarded-host,x-forwarded-proto,x-forwarded-port
+    networks:
+      # default: reach photon/osrm/redis. traefik: be reachable by the proxy.
+      - default
+      - traefik
+    labels:
+      traefik.enable: "true"
+      # The gateway sits on two networks; pin the one Traefik can actually route to.
+      traefik.docker.network: ${TRAEFIK_NETWORK:-traefik}
+      traefik.http.routers.geo.rule: Host(`${GEO_DOMAIN:?GEO_DOMAIN must be set for compose.traefik.yaml}`)
+      traefik.http.routers.geo.entrypoints: ${TRAEFIK_ENTRYPOINT:-websecure}
+      traefik.http.routers.geo.tls.certresolver: ${TRAEFIK_CERTRESOLVER:-letsencrypt}
+      traefik.http.routers.geo.service: geo
+      traefik.http.services.geo.loadbalancer.server.port: "80"
+
+networks:
+  traefik:
+    external: true
+    name: ${TRAEFIK_NETWORK:-traefik}

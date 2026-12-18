@@ -1,0 +1,138 @@
+# Self-hosting from published images: no source checkout, no image build, no host ports.
+#
+#   docker compose -f compose.selfhost.yaml up -d                                 # no ingress (bring your own)
+#   docker compose -f compose.selfhost.yaml -f compose.traefik.yaml up -d         # behind Traefik
+#
+# Standalone file on purpose (not an overlay on compose.yaml): compose.yaml publishes a
+# host port and always builds the OSRM graph, and Compose can merge but not remove keys.
+#
+# OSRM graph: the serving path never builds it. `osrm` serves whatever is in the
+# osrm_data volume and refuses to start while the volume holds no finished graph.
+# Fill the volume either way (see README):
+#   - build in place:  docker compose -f compose.selfhost.yaml run --rm osrm-init
+#                      (profile "osrm-build"; needs ./osrm/build.sh and ~17 GB RAM for DE)
+#   - or import a graph built on a bigger machine into <project>_osrm_data.
+
+services:
+  gateway:
+    image: ghcr.io/lucasboerner/geo-microservice:${IMAGE_TAG:-latest}
+    restart: unless-stopped
+    environment:
+      # Plain HTTP inside the container; TLS belongs to whatever proxy sits in front.
+      SERVER_NAME: ${SERVER_NAME:-:80}
+      CADDY_SERVER_EXTRA_DIRECTIVES: 'header ?Link `</docs.jsonld>; rel="http://www.w3.org/ns/hydra/core#apiDocumentation"`'
+      # The prod image bakes the committed .env at build time (dev defaults such as
+      # API_KEY=1234, ENABLE_REDIS=true). Real env vars win over it, so every app
+      # setting is passed explicitly here, with the .env.dist defaults.
+      APP_SECRET: ${APP_SECRET:?APP_SECRET must be set (e.g. openssl rand -hex 16)}
+      API_KEY: ${API_KEY:-}
+      CORS_ALLOW_ORIGIN: ${CORS_ALLOW_ORIGIN:-*}
+      DEFAULT_LANG: ${DEFAULT_LANG:-de}
+      CACHE_TTL: ${CACHE_TTL:-86400}
+      REGION: ${REGION:-de}
+      ENABLE_REDIS: ${ENABLE_REDIS:-false}
+      REDIS_URL: redis://redis:6379
+      FRANKENPHP_WORKERS: ${FRANKENPHP_WORKERS:-32}
+      FRANKENPHP_MAX_WAIT_TIME: ${FRANKENPHP_MAX_WAIT_TIME:-10s}
+      # Internal upstreams on the compose network; the baked .env points at public demos.
+      PHOTON_URL: http://photon:2322
+      OSRM_URL: http://osrm:5000
+    depends_on:
+      photon:
+        condition: service_healthy
+      osrm:
+        condition: service_healthy
+    volumes:
+      - caddy_data:/data
+      - caddy_config:/config
+
+  photon:
+    # Pinned for reproducible deploys: a newer image may expect a different index than the one in photon_data.
+    image: rtuszik/photon-docker:2.5.0
+    restart: unless-stopped
+    environment:
+      # Photon accepts country codes / names / continents (de, germany, europe, ...).
+      REGION: ${REGION:-de}
+    volumes:
+      - photon_data:/photon/data
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - "curl -fsS 'http://localhost:2322/api?q=test&limit=1' >/dev/null 2>&1 || wget -qO- 'http://localhost:2322/api?q=test&limit=1' >/dev/null 2>&1"
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      # First boot downloads a multi-GB prebuilt index; raise for large regions.
+      start_period: 600s
+
+  # One-shot graph build, off the serving path: only runs when asked for
+  # (`run --rm osrm-init` or `--profile osrm-build`). The build peaks far above
+  # what serving needs (~17 GB RAM for DE), so small hosts import a graph instead.
+  osrm-init:
+    # Keep this tag identical to the `osrm` service (and compose.yaml): a graph is only
+    # valid for the OSRM version that built it. Bumping it means rebuilding osrm_data.
+    # The -debian variant is required: osrm/build.sh needs bash and apt-get.
+    image: ghcr.io/project-osrm/osrm-backend:v26.11.0-debian
+    profiles: ["osrm-build"]
+    restart: "no"
+    environment:
+      REGION: ${REGION:-de}
+      GEOFABRIK_URL: ${GEOFABRIK_URL:-}
+      OSRM_PROFILE: ${OSRM_PROFILE:-car}
+    volumes:
+      - osrm_data:/data
+      # The build script is the one file this stack needs from the repo; copy osrm/build.sh
+      # next to this compose file. Fail instead of letting Docker create an empty directory.
+      - type: bind
+        source: ./osrm/build.sh
+        target: /build.sh
+        read_only: true
+        bind:
+          create_host_path: false
+    entrypoint: ["/bin/bash", "/build.sh"]
+
+  osrm:
+    # Same tag as osrm-init: the graph in osrm_data is tied to the OSRM version that built it.
+    image: ghcr.io/project-osrm/osrm-backend:v26.11.0-debian
+    restart: unless-stopped
+    # Guard on the marker osrm/build.sh writes last: a missing or half-copied graph
+    # gives a clear log line instead of an osrm-routed crash loop.
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        if [ ! -f /data/.osrm-build-complete ]; then
+          echo "[osrm] no finished graph in osrm_data (/data/.osrm-build-complete missing)." >&2
+          echo "[osrm] build it (run --rm osrm-init) or import one, see README." >&2
+          exit 1
+        fi
+        exec osrm-routed --algorithm mld /data/region.osrm
+    depends_on:
+      # Only enforced when the osrm-build profile is active; otherwise osrm serves the existing volume.
+      osrm-init:
+        condition: service_completed_successfully
+        required: false
+    volumes:
+      # Read-only: serving never writes the graph.
+      - osrm_data:/data:ro
+    healthcheck:
+      # osrm-routed binds :5000 only once the graph is loaded — TCP liveness via bash.
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/5000"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+  redis:
+    image: redis:7.4.12-alpine
+    restart: unless-stopped
+    # Activated only when ENABLE_REDIS=true (.env maps it to COMPOSE_PROFILES).
+    profiles: ["true"]
+    volumes:
+      - redis_data:/data
+
+volumes:
+  caddy_data:
+  caddy_config:
+  photon_data:
+  osrm_data:
+  redis_data:
