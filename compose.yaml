@@ -33,7 +33,8 @@ services:
       - caddy_config:/config
 
   photon:
-    image: rtuszik/photon-docker:latest
+    # Pinned for reproducible deploys: a newer image may expect a different index than the one in photon_data.
+    image: rtuszik/photon-docker:2.5.0
     restart: unless-stopped
     environment:
       # Photon accepts country codes / names / continents (de, germany, europe, ...).
@@ -51,7 +52,10 @@ services:
       start_period: 600s
 
   osrm-init:
-    image: ghcr.io/project-osrm/osrm-backend:latest
+    # Keep this tag identical to the `osrm` service (and compose.selfhost.yaml): a graph is
+    # only valid for the OSRM version that built it. Bumping it means rebuilding osrm_data.
+    # The -debian variant is required: osrm/build.sh needs bash and apt-get.
+    image: ghcr.io/project-osrm/osrm-backend:v26.11.0-debian
     restart: "no"
     environment:
       REGION: ${REGION:-de}
@@ -63,7 +67,8 @@ services:
     entrypoint: ["/bin/bash", "/build.sh"]
 
   osrm:
-    image: ghcr.io/project-osrm/osrm-backend:latest
+    # Same tag as osrm-init: the graph in osrm_data is tied to the OSRM version that built it.
+    image: ghcr.io/project-osrm/osrm-backend:v26.11.0-debian
     restart: unless-stopped
     command: ["osrm-routed", "--algorithm", "mld", "/data/region.osrm"]
     depends_on:
